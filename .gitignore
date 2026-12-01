@@ -16,3 +16,4 @@ TMessagesProj_AppHuawei/afat/
 /server/
 *.patch
 diff_prof.*
+TMessagesProj/jni/ffmpeg/build_android
