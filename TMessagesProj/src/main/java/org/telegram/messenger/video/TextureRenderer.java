@@ -43,7 +43,6 @@ import androidx.annotation.RequiresApi;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
-import org.telegram.messenger.Bitmaps;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLog;
@@ -752,16 +751,43 @@ public class TextureRenderer {
     }
 
     private void drawEntity(VideoEditedInfo.MediaEntity entity, int textColor, long time) {
-        if (entity.ptr != 0) {
+        if (entity.type == VideoEditedInfo.MediaEntity.TYPE_CAPTION) {
+            // a caption is drawn only in its time; its bitmap is made when it starts and dropped when it ends
+            final long ms = time / 1_000_000L;
+            if (ms < entity.captionStart || ms >= entity.captionEnd) {
+                if (entity.bitmap != null && ms >= entity.captionEnd) {
+                    entity.bitmap.recycle();
+                    entity.bitmap = null;
+                }
+                return;
+            }
+            if (entity.bitmap == null) {
+                try {
+                    initTextEntity(entity);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                    return;
+                }
+            }
+            if (entity.captionWords != null && entity.view instanceof EditTextOutline && entity.canvas != null && entity.bitmap != null) {
+                // the word being said: the caption is drawn again whenever its highlight changes
+                final EditTextOutline editText = (EditTextOutline) entity.view;
+                if (editText.setSpokenTime(ms)) {
+                    entity.bitmap.eraseColor(Color.TRANSPARENT);
+                    editText.draw(entity.canvas);
+                }
+            }
+        }
+        if (entity.lottieNative != null) {
             if (entity.bitmap == null || entity.W <= 0 || entity.H <= 0) {
                 return;
             }
-            RLottieNative.getFrame(entity.ptr, (int) entity.currentFrame, entity.bitmap, true);
+            entity.lottieNative.getFrame((int) entity.currentFrame, entity.bitmap, true);
             applyRoundRadius(entity, entity.bitmap, (entity.subType & 8) != 0 ? textColor : 0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stickerTexture[0]);
             GLUtils.texImage2D(GL10.GL_TEXTURE_2D, 0, entity.bitmap, 0);
             entity.currentFrame += entity.framesPerDraw;
-            if (entity.currentFrame >= entity.metadata[0]) {
+            if (entity.currentFrame >= entity.lottieNative.getFrameCount()) {
                 entity.currentFrame = 0;
             }
             drawTexture(false, stickerTexture[0], entity.x, entity.y, entity.width, entity.height, entity.rotation, (entity.subType & 2) != 0);
@@ -1409,10 +1435,21 @@ public class TextureRenderer {
             editText.setTextColor(entity.color);
         }
 
+        if (entity.type == VideoEditedInfo.MediaEntity.TYPE_CAPTION) {
+            editText.setMaxLines(3); // as in the editor (CaptionsView)
+            org.telegram.ui.Components.Paint.Views.CaptionsView.applyShadow(editText, entity.subType);
+        }
         editText.measure(View.MeasureSpec.makeMeasureSpec(entity.viewWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(entity.viewHeight, View.MeasureSpec.EXACTLY));
         editText.layout(0, 0, entity.viewWidth, entity.viewHeight);
         entity.bitmap = Bitmap.createBitmap(entity.viewWidth, entity.viewHeight, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(entity.bitmap);
+        if (entity.type == VideoEditedInfo.MediaEntity.TYPE_CAPTION && entity.captionWords != null) {
+            editText.setTallFrame(true);
+            editText.setSpokenWords(entity.captionWords);
+            editText.setSpokenTime(entity.captionStart);
+            entity.view = editText;
+            entity.canvas = canvas;
+        }
         editText.draw(canvas);
     }
 
@@ -1513,9 +1550,8 @@ public class TextureRenderer {
                 return;
             }
             entity.bitmap = Bitmap.createBitmap(entity.W, entity.H, Bitmap.Config.ARGB_8888);
-            entity.metadata = new int[3];
-            entity.ptr = RLottieNative.create(entity.text, null, entity.W, entity.H, entity.metadata, false, null, false, 0);
-            entity.framesPerDraw = entity.metadata[1] / videoFps;
+            entity.lottieNative = RLottieNative.createFromFile(entity.text);
+            entity.framesPerDraw = entity.lottieNative != null ? entity.lottieNative.getFps() / videoFps : 0;
         } else if ((entity.subType & 4) != 0) {
             entity.looped = false;
             entity.animatedFileDrawable = new AnimatedFileDrawable(new File(entity.text), true, 0, 0, null, null, null, 0, UserConfig.selectedAccount, true, 512, 512, null);
@@ -1666,7 +1702,9 @@ public class TextureRenderer {
                     matrix.postScale(orientation.second == 1 ? -1 : 1, orientation.second == 2 ? -1 : 1);
                 if (orientation.first != 0)
                     matrix.postRotate(orientation.first);
-                bitmap = Bitmaps.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+                int width1 = bitmap.getWidth();
+                int height1 = bitmap.getHeight();
+                bitmap = Bitmap.createBitmap(bitmap, 0, 0, width1, height1, matrix, true);
             }
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0);
             width.set(bitmap.getWidth());
@@ -1872,8 +1910,8 @@ public class TextureRenderer {
         if (mediaEntities != null) {
             for (int a = 0, N = mediaEntities.size(); a < N; a++) {
                 VideoEditedInfo.MediaEntity entity = mediaEntities.get(a);
-                if (entity.ptr != 0) {
-                    RLottieNative.destroy(entity.ptr);
+                if (entity.lottieNative != null) {
+                    entity.lottieNative.recycle();
                 }
                 if (entity.animatedFileDrawable != null) {
                     entity.animatedFileDrawable.recycle();
